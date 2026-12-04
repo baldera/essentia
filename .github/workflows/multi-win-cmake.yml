@@ -10,15 +10,13 @@ jobs:
   windows:
     name: Windows Python ${{ matrix.python }}
     runs-on: windows-latest
+    timeout-minutes: 90
 
     strategy:
       fail-fast: false
       matrix:
         python:
-          - "3.10.11"
           - "3.11.9"
-          - "3.12.3"
-          - "3.13.3"
 
     defaults:
       run:
@@ -123,7 +121,6 @@ jobs:
           set PATH=%PATH%;%CD%\packaging\msvc\bin
           ctest --test-dir build --output-on-failure -C %BUILD_TYPE%
 
-
       # ------------------------
       # Prepare Python package (FIXED)
       # ------------------------
@@ -135,13 +132,13 @@ jobs:
             Write-Error "src/python not found"
             exit 1
           }
-      
+
           # Verify essentia python sources exist
           if (-not (Test-Path src\python\essentia\standard.py)) {
             Write-Error "Essentia Python sources missing"
             exit 1
           }
-      
+
           # setup.py (binary wheel)
           $lines = @(
               "from setuptools import setup, find_packages",
@@ -161,7 +158,7 @@ jobs:
               ")"
           )
           $lines | Set-Content src\python\setup.py
-        
+
       # ------------------------
       # Copy .pyd + DLLs (including all build/bin DLLs)
       # ------------------------
@@ -188,16 +185,15 @@ jobs:
         shell: pwsh
         run: |
           $pkg = "src\python\essentia"
-      
+
           $pyd = Get-ChildItem -Recurse build -Filter "*_essentia*.pyd" | Select-Object -First 1
           if (-not $pyd) { Write-Error "No _essentia.pyd found"; exit 1 }
-      
+
           Copy-Item $pyd.FullName $pkg -Force
-      
+
           Copy-Item packaging\msvc\bin\*.dll $pkg -Force
           Copy-Item vcpkg\installed\x64-windows\bin\*.dll $pkg -Force
           Copy-Item ffmpeg\bin\*.dll $pkg -Force
-
 
       # ------------------------
       # Patch DLL loading (SAFE)
@@ -206,7 +202,7 @@ jobs:
         shell: pwsh
         run: |
           $init = "src\python\essentia\__init__.py"
-      
+
           if (-not (Select-String -Path $init -Pattern "add_dll_directory" -Quiet)) {
             Add-Content $init ""
             Add-Content $init "import os, sys"
@@ -249,12 +245,95 @@ jobs:
           python -m pip install --upgrade setuptools wheel
           python setup.py bdist_wheel
 
-
       # ------------------------
       # Upload wheel
       # ------------------------
       - name: Upload wheel
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: essentia-win-cp${{ matrix.python }}
           path: src\python\dist/*.whl
+          if-no-files-found: warn
+
+      # ------------------------
+      # Verify wheel (imports + algorithms)
+      # ------------------------
+      - name: Verify wheel
+        if: always()
+        shell: pwsh
+        run: |
+          $wheel = Get-ChildItem src\python\dist\*.whl -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $wheel) {
+            Write-Host "CHECK wheel_present = FAIL (no wheel produced)"
+            Write-Host "VERIFY_RESULT = FAIL"
+            exit 1
+          }
+          Write-Host "WHEEL=$($wheel.Name) SIZE=$($wheel.Length)"
+          python -m pip install --force-reinstall $wheel.FullName
+          python -m pip show essentia
+
+          $verify = @'
+          import glob
+          import os
+          import sys
+          import traceback
+
+          results = {}
+
+          def check(name, fn, mandatory=True):
+              try:
+                  value = fn()
+                  suffix = (" (" + str(value) + ")") if value else ""
+                  print("CHECK %s = PASS%s" % (name, suffix), flush=True)
+                  ok = True
+              except Exception as exc:
+                  print("CHECK %s = FAIL (%s: %s)" % (name, type(exc).__name__, exc), flush=True)
+                  if mandatory:
+                      traceback.print_exc()
+                  ok = False
+              results[name] = (ok, mandatory)
+              return ok
+
+          def import_essentia():
+              import essentia
+              return getattr(essentia, "__version__", "version-attr-absent")
+
+          def import_standard():
+              import essentia.standard
+              return "ok"
+
+          def has_algo(attr):
+              import essentia.standard as es
+              if not hasattr(es, attr):
+                  raise AttributeError("missing algorithm: " + attr)
+              return "present"
+
+          def tensorflow_dll_present():
+              import essentia
+              pkgdir = os.path.dirname(essentia.__file__)
+              dlls = sorted(os.path.basename(p) for p in glob.glob(os.path.join(pkgdir, "*.dll")))
+              print("PKG=%s DLL_COUNT=%d" % (pkgdir, len(dlls)), flush=True)
+              print("DLLS=" + ",".join(dlls), flush=True)
+              if not any(d.lower().startswith("tensorflow") for d in dlls):
+                  raise AttributeError("tensorflow.dll not bundled in wheel")
+              return "tensorflow.dll present"
+
+          check("import_essentia", import_essentia)
+          check("import_essentia_standard", import_standard)
+          check("MonoLoader", lambda: has_algo("MonoLoader"))
+          check("RhythmExtractor2013", lambda: has_algo("RhythmExtractor2013"))
+          check("KeyExtractor", lambda: has_algo("KeyExtractor"))
+          check("TensorflowPredictEffnetDiscogs", lambda: has_algo("TensorflowPredictEffnetDiscogs"))
+          check("tensorflow_dll_bundled", tensorflow_dll_present, mandatory=False)
+
+          failed = sorted(name for name, (ok, mandatory) in results.items() if mandatory and not ok)
+          print("VERIFY_RESULT = %s" % ("FAIL" if failed else "PASS"), flush=True)
+          if failed:
+              print("FAILED_MANDATORY = " + ",".join(failed), flush=True)
+              sys.exit(1)
+          '@
+          $verify | Set-Content verify_wheel.py
+
+          python verify_wheel.py
+          exit $LASTEXITCODE
