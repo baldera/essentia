@@ -1,0 +1,158 @@
+name: Verify Windows Wheel
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  verify-wheel:
+    name: Verify essentia wheel (Windows x64 / cp311)
+    runs-on: windows-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Setup Python 3.11.9 (x64)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11.9'
+          architecture: x64
+
+      - name: Download wheel artifact from run 47442155284
+        uses: actions/download-artifact@v4
+        with:
+          name: essentia-win-cp3.11.9
+          run-id: 47442155284
+          repository: baldera/essentia
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: wheel
+
+      - name: Install dependencies and wheel
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          if ($LASTEXITCODE -ne 0) { Write-Host "PIP_FAILED: pip upgrade (exit $LASTEXITCODE)"; exit 1 }
+          python -m pip install "six==1.17.0" "numpy==2.4.6"
+          if ($LASTEXITCODE -ne 0) { Write-Host "PIP_FAILED: six/numpy (exit $LASTEXITCODE)"; exit 1 }
+          $whl = Get-ChildItem wheel -Recurse -Filter *.whl -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $whl) {
+            Write-Host "CHECK wheel_present = FAIL (artifact contained no wheel)"
+            Write-Host "VERIFY_RESULT = FAIL"
+            exit 1
+          }
+          Write-Host "WHEEL=$($whl.Name) SIZE=$($whl.Length)"
+          python -m pip install --no-deps $whl.FullName
+          if ($LASTEXITCODE -ne 0) { Write-Host "PIP_FAILED: wheel install (exit $LASTEXITCODE)"; exit 1 }
+          python -m pip show essentia
+          if ($LASTEXITCODE -ne 0) { Write-Host "PIP_FAILED: pip show (exit $LASTEXITCODE)"; exit 1 }
+
+      - name: Verify wheel
+        id: verify
+        if: always()
+        shell: pwsh
+        run: |
+          $verify = @'
+          import glob
+          import importlib.util
+          import os
+          import sys
+          import traceback
+
+          REPORT = "verify_report.txt"
+          lines = []
+
+
+          def emit(text):
+              print(text, flush=True)
+              lines.append(text)
+
+
+          def check(name, fn, mandatory=True):
+              try:
+                  value = fn()
+                  suffix = (" (" + str(value) + ")") if value else ""
+                  emit("CHECK %s = PASS%s" % (name, suffix))
+                  ok = True
+              except Exception as exc:
+                  emit("CHECK %s = FAIL (%s: %s)" % (name, type(exc).__name__, exc))
+                  if mandatory:
+                      lines.append(traceback.format_exc())
+                      traceback.print_exc()
+                  ok = False
+              results[name] = (ok, mandatory)
+              return ok
+
+
+          def import_essentia():
+              import essentia
+              return getattr(essentia, "__version__", "version-attr-absent")
+
+
+          def import_standard():
+              import essentia.standard
+              return "ok"
+
+
+          def has_algo(attr):
+              import essentia.standard as es
+              if not hasattr(es, attr):
+                  raise AttributeError("missing algorithm: " + attr)
+              return "present"
+
+
+          def tensorflow_dll_present():
+              spec = importlib.util.find_spec("essentia")
+              if spec is None or not spec.submodule_search_locations:
+                  raise RuntimeError("essentia package not locatable without import")
+              pkgdir = list(spec.submodule_search_locations)[0]
+              dlls = sorted(os.path.basename(p) for p in glob.glob(os.path.join(pkgdir, "*.dll")))
+              pyds = sorted(os.path.basename(p) for p in glob.glob(os.path.join(pkgdir, "*.pyd")))
+              emit("PKG=%s" % pkgdir)
+              emit("DLL_COUNT=%d" % len(dlls))
+              emit("DLLS=" + ",".join(dlls))
+              emit("PYD_COUNT=%d" % len(pyds))
+              emit("PYDS=" + ",".join(pyds))
+              if not any(d.lower().startswith("tensorflow") for d in dlls):
+                  raise AttributeError("tensorflow.dll not bundled in wheel")
+              return "tensorflow.dll present"
+
+
+          results = {}
+
+          emit("=== Native binaries (inspected without importing essentia) ===")
+          check("tensorflow_dll_present", tensorflow_dll_present)
+
+          emit("=== Import and algorithm checks ===")
+          check("import_essentia", import_essentia)
+          check("import_essentia_standard", import_standard)
+          check("MonoLoader", lambda: has_algo("MonoLoader"))
+          check("RhythmExtractor2013", lambda: has_algo("RhythmExtractor2013"))
+          check("KeyExtractor", lambda: has_algo("KeyExtractor"))
+          check("TensorflowPredictEffnetDiscogs", lambda: has_algo("TensorflowPredictEffnetDiscogs"))
+
+          failed = sorted(name for name, (ok, mandatory) in results.items() if mandatory and not ok)
+          emit("VERIFY_RESULT = %s" % ("FAIL" if failed else "PASS"))
+          if failed:
+              emit("FAILED_MANDATORY = " + ",".join(failed))
+
+          with open(REPORT, "w", encoding="utf-8") as fh:
+              fh.write("\n".join(lines) + "\n")
+
+          if failed:
+              sys.exit(1)
+          '@
+          $verify | Set-Content -Encoding utf8 verify_wheel.py
+          python verify_wheel.py 2>&1 | Tee-Object -FilePath verify_stdout.txt
+          exit $LASTEXITCODE
+
+      - name: Upload verification report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify-report
+          path: |
+            verify_report.txt
+            verify_stdout.txt
+          if-no-files-found: warn
