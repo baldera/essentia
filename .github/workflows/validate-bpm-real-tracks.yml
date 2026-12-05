@@ -1,0 +1,453 @@
+name: Validate BPM on Real Open-License Tracks
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  prepare:
+    name: Download 10 open-license tracks and compute SHA-256
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Download tracks from Internet Archive and build manifest
+        shell: bash
+        run: |
+          mkdir -p tracks
+          cat > tracks/list.tsv <<'TSV'
+          01	songforthecrowman	Song For The Crowman.mp3	https://archive.org/download/songforthecrowman/Song%20For%20The%20Crowman.mp3	https://creativecommons.org/licenses/by-nc-nd/4.0/	9159149
+          02	enrmp545_singularity_observatory_-_aeon_thunders	01_singularity_observatory_-_a_storm_is_about_to_come.mp3	https://archive.org/download/enrmp545_singularity_observatory_-_aeon_thunders/01_singularity_observatory_-_a_storm_is_about_to_come.mp3	https://creativecommons.org/licenses/by-nc-sa/4.0/	12311894
+          03	snr146	01.MOBYL_-_m1.mp3	https://archive.org/download/snr146/01.MOBYL_-_m1.mp3	http://creativecommons.org/licenses/by-nc-sa/3.0/	5094498
+          04	snr120	01.TEAL_-_qgth.mp3	https://archive.org/download/snr120/01.TEAL_-_qgth.mp3	http://creativecommons.org/licenses/by-nc-sa/3.0/	7725354
+          05	hujan022	01.OkitronicSystemsilentMurderMix.mp3	https://archive.org/download/hujan022/01.OkitronicSystemsilentMurderMix.mp3	http://creativecommons.org/licenses/by-nc-sa/3.0/	7165416
+          06	enrmp511_m-pex_-_cynetik-1	01_m-pex_-_almathar.mp3	https://archive.org/download/enrmp511_m-pex_-_cynetik-1/01_m-pex_-_almathar.mp3	https://creativecommons.org/licenses/by-nc-sa/4.0/	11064636
+          07	enrmp339_frame_-_random_features	02_frame_-_around_the_entrance.mp3	https://archive.org/download/enrmp339_frame_-_random_features/02_frame_-_around_the_entrance.mp3	http://creativecommons.org/licenses/by-nc-sa/3.0/	3166766
+          08	foot280	foot280_01-ish10_yow1r0-experimental_android_work_05.mp3	https://archive.org/download/foot280/foot280_01-ish10_yow1r0-experimental_android_work_05.mp3	http://creativecommons.org/licenses/by-nc-sa/4.0/	6022928
+          09	BloodyRomero-Jazzzzz	02.Intelligence = Madness.mp3	https://archive.org/download/BloodyRomero-Jazzzzz/02.Intelligence%20%3D%20Madness.mp3	http://creativecommons.org/licenses/by-nc-nd/3.0/	7439866
+          10	chase029	01_-_Etiket_Zero_-_Two_Hundred_And_Fifty_Eight_Hope_vbr.mp3	https://archive.org/download/chase029/01_-_Etiket_Zero_-_Two_Hundred_And_Fifty_Eight_Hope_vbr.mp3	http://creativecommons.org/licenses/by-sa/3.0/	10845712
+          TSV
+          FAIL=0
+          while IFS=$'\t' read -r idx ident fname url license size; do
+            local_file=$(printf 'track%s.mp3' "$idx")
+            echo "DOWNLOAD idx=$idx ident=$ident -> $local_file"
+            curl -L --fail --retry 3 --retry-delay 2 -sS -o "tracks/$local_file" "$url"
+            rc=$?
+            if [ "$rc" -ne 0 ]; then echo "DOWNLOAD_FAIL idx=$idx rc=$rc"; FAIL=1; continue; fi
+            actual=$(wc -c < "tracks/$local_file")
+            if [ "$actual" != "$size" ]; then echo "SIZE_MISMATCH idx=$idx expected=$size actual=$actual"; FAIL=1; fi
+            sha=$(sha256sum "tracks/$local_file" | awk '{print $1}')
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$idx" "$ident" "$fname" "$url" "$license" "$size" "$local_file" "$sha" >> tracks/resolved.tsv
+          done < tracks/list.tsv
+          if [ "$FAIL" -ne 0 ]; then echo "DOWNLOAD_RESULT = FAIL"; exit 1; fi
+          echo "DOWNLOAD_RESULT = PASS"
+
+      - name: Write shared analysis script
+        shell: bash
+        run: |
+          cat > tracks/analyze_tracks.py <<'PYANALYZE'
+          #!/usr/bin/env python3
+          """ID-08F5F: RhythmExtractor2013 BPM across platforms on real open-license tracks."""
+          import argparse
+          import json
+          import os
+          import platform
+          import sys
+          import time
+          import traceback
+
+          import numpy as np
+
+
+          def analyze(manifest_path, audio_dir, tag, out_path):
+              with open(manifest_path, encoding="utf-8") as fh:
+                  manifest = json.load(fh)
+
+              import essentia
+              import essentia.standard as es
+
+              records = []
+              for entry in manifest["tracks"]:
+                  rec = {
+                      "index": int(entry["index"]),
+                      "identifier": entry["identifier"],
+                      "filename": entry["filename"],
+                      "source_url": entry["url"],
+                      "license": entry["license"],
+                      "sha256_file": entry["sha256"],
+                      "size_bytes": int(entry["size"]),
+                      "local_file": entry["local_file"],
+                      "ok": False,
+                      "error": None,
+                      "bpm_raw": None,
+                      "bpm_confidence": None,
+                      "bpm_rounded": None,
+                      "bpm_curated": None,
+                      "pcm_len": None,
+                      "rhythm_s": None,
+                  }
+                  path = os.path.join(audio_dir, entry["local_file"])
+                  try:
+                      started = time.monotonic()
+                      audio = es.MonoLoader(filename=str(path))()
+                      audio = np.asarray(audio, dtype=np.float32)
+                      bpm, ticks, confidence, estimates, intervals = es.RhythmExtractor2013(method="multifeature")(audio)
+                      rec["rhythm_s"] = time.monotonic() - started
+                      rec["pcm_len"] = int(audio.shape[0])
+                      bpm_f = float(bpm)
+                      rec["bpm_raw"] = bpm_f
+                      rec["bpm_confidence"] = float(confidence)
+                      # Curated Lib contract (app/analyzer/core.py::_try_essentia_bpm_key)
+                      bpm_i = int(round(bpm_f)) if bpm_f > 0.0 else None
+                      rec["bpm_rounded"] = bpm_i
+                      curated = bpm_i
+                      if curated is not None and (curated < 30 or curated > 300):
+                          curated = None
+                      rec["bpm_curated"] = curated
+                      rec["ok"] = True
+                  except Exception as exc:
+                      rec["error"] = "%s: %s" % (type(exc).__name__, exc)
+                      traceback.print_exc()
+                  print("TRACK %02d %-46s bpm_raw=%s conf=%s rounded=%s curated=%s ok=%s" % (
+                      rec["index"], rec["identifier"], rec["bpm_raw"], rec["bpm_confidence"],
+                      rec["bpm_rounded"], rec["bpm_curated"], rec["ok"]), flush=True)
+                  records.append(rec)
+
+              result = {
+                  "tag": tag,
+                  "platform": sys.platform,
+                  "machine": platform.machine(),
+                  "runner_os": os.environ.get("RUNNER_OS", ""),
+                  "runner_arch": os.environ.get("RUNNER_ARCH", ""),
+                  "essentia": getattr(essentia, "__version__", "unknown"),
+                  "numpy": np.__version__,
+                  "python": platform.python_version(),
+                  "records": records,
+              }
+              with open(out_path, "w", encoding="utf-8") as fh:
+                  json.dump(result, fh, indent=2, sort_keys=True)
+              ok = sum(1 for r in records if r["ok"])
+              print("PLATFORM=%s OS=%s ARCH=%s ESSENTIA=%s NUMPY=%s PYTHON=%s" % (
+                  tag, result["runner_os"], result["runner_arch"], result["essentia"],
+                  result["numpy"], result["python"]), flush=True)
+              print("TRACKS_OK=%d/%d" % (ok, len(records)), flush=True)
+              return 0 if ok > 0 else 1
+
+
+          def main():
+              parser = argparse.ArgumentParser()
+              parser.add_argument("--manifest", required=True)
+              parser.add_argument("--audio-dir", required=True)
+              parser.add_argument("--tag", required=True)
+              parser.add_argument("--out", required=True)
+              args = parser.parse_args()
+              return analyze(args.manifest, args.audio_dir, args.tag, args.out)
+
+
+          if __name__ == "__main__":
+              try:
+                  raise SystemExit(main())
+              except SystemExit:
+                  raise
+              except BaseException:
+                  traceback.print_exc()
+                  raise
+          PYANALYZE
+          echo "ANALYZE_SCRIPT_SHA256=$(sha256sum tracks/analyze_tracks.py | awk '{print $1}')"
+
+      - name: Build manifest.json
+        shell: bash
+        run: |
+          python3 - <<'PYMAN'
+          import json
+
+          tracks = []
+          with open("tracks/resolved.tsv", encoding="utf-8") as fh:
+              for line in fh:
+                  line = line.rstrip("\n")
+                  if not line:
+                      continue
+                  idx, ident, fname, url, license, size, local_file, sha = line.split("\t")
+                  tracks.append({
+                      "index": int(idx),
+                      "identifier": ident,
+                      "filename": fname,
+                      "url": url,
+                      "license": license,
+                      "size": int(size),
+                      "local_file": local_file,
+                      "sha256": sha,
+                  })
+          with open("tracks/manifest.json", "w", encoding="utf-8") as fh:
+              json.dump({"tracks": tracks}, fh, indent=2, sort_keys=True)
+          print("MANIFEST_TRACKS=%d" % len(tracks))
+          PYMAN
+          rm -f tracks/list.tsv tracks/resolved.tsv
+          ls -l tracks
+
+      - name: Upload shared tracks and analysis script
+        uses: actions/upload-artifact@v4
+        with:
+          name: tracks
+          path: tracks
+          if-no-files-found: error
+
+  windows:
+    name: Windows x64 - BPM on real tracks
+    needs: prepare
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Setup Python 3.11.9 (x64)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11.9'
+          architecture: x64
+
+      - name: Download shared tracks
+        uses: actions/download-artifact@v4
+        with:
+          name: tracks
+          path: tracks
+
+      - name: Download validated wheel from run 47442155284
+        uses: actions/download-artifact@v4
+        with:
+          name: essentia-win-cp3.11.9
+          run-id: 47442155284
+          repository: baldera/essentia
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: wheel
+
+      - name: Install dependencies and validated wheel
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          if ($LASTEXITCODE -ne 0) { Write-Host "PIP_FAILED: pip upgrade (exit $LASTEXITCODE)"; exit 1 }
+          python -m pip install "six==1.17.0" "numpy==2.4.6"
+          if ($LASTEXITCODE -ne 0) { Write-Host "PIP_FAILED: six/numpy (exit $LASTEXITCODE)"; exit 1 }
+          $whl = Get-ChildItem wheel -Recurse -Filter *.whl -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $whl) { Write-Host "PIP_FAILED: artifact contained no wheel"; exit 1 }
+          Write-Host "WHEEL=$($whl.Name) SIZE=$($whl.Length)"
+          python -m pip install --no-deps $whl.FullName
+          if ($LASTEXITCODE -ne 0) { Write-Host "PIP_FAILED: wheel install (exit $LASTEXITCODE)"; exit 1 }
+
+      - name: Verify runner architecture (Windows)
+        shell: pwsh
+        run: |
+          $osArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+          $pyArch = (python -c "import platform;print(platform.machine())")
+          Write-Host "RUNNER_ARCH=$env:RUNNER_ARCH OS_ARCH=$osArch PY_ARCH=$pyArch"
+          if ($env:RUNNER_ARCH -ne "X64") { Write-Host "ARCH_CHECK=FAIL (runner $env:RUNNER_ARCH)"; exit 1 }
+          if ($osArch -ne "X64") { Write-Host "ARCH_CHECK=FAIL (os $osArch)"; exit 1 }
+          if ($pyArch -notmatch "AMD64") { Write-Host "ARCH_CHECK=FAIL (python $pyArch)"; exit 1 }
+          Write-Host "ARCH_CHECK=PASS"
+
+      - name: Run BPM analysis (Windows)
+        shell: pwsh
+        run: |
+          python -u -X faulthandler tracks/analyze_tracks.py --manifest tracks/manifest.json --audio-dir tracks --tag windows --out results-windows.json 2>&1 | Tee-Object -FilePath stdout-windows.txt
+          exit $LASTEXITCODE
+
+      - name: Upload Windows results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bpm-windows
+          path: |
+            results-windows.json
+            stdout-windows.txt
+          if-no-files-found: warn
+
+  macos:
+    name: macOS ARM64 - BPM on real tracks
+    needs: prepare
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Setup Python 3.11.9
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11.9'
+
+      - name: Download shared tracks
+        uses: actions/download-artifact@v4
+        with:
+          name: tracks
+          path: tracks
+
+      - name: Install Curated Lib macOS dependencies
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "essentia-tensorflow==2.1b6.dev1389" "numpy==2.4.6" "six==1.17.0"
+          python -m pip show essentia-tensorflow | sed -n '1,3p'
+
+      - name: Verify runner architecture (macOS)
+        shell: bash
+        run: |
+          echo "RUNNER_ARCH=$RUNNER_ARCH UNAME=$(uname -m)"
+          python -c "import platform;print('PY_MACHINE='+platform.machine());print('PY_ARCH='+platform.architecture()[0])"
+          if [ "$RUNNER_ARCH" != "ARM64" ]; then echo "ARCH_CHECK=FAIL (runner $RUNNER_ARCH)"; exit 1; fi
+          if [ "$(uname -m)" != "arm64" ]; then echo "ARCH_CHECK=FAIL (uname $(uname -m))"; exit 1; fi
+          if [ "$(python -c 'import platform;print(platform.machine())')" != "arm64" ]; then echo "ARCH_CHECK=FAIL (python not arm64)"; exit 1; fi
+          echo "ARCH_CHECK=PASS"
+
+      - name: Run BPM analysis (macOS)
+        shell: bash
+        run: |
+          python -u -X faulthandler tracks/analyze_tracks.py --manifest tracks/manifest.json --audio-dir tracks --tag macos --out results-macos.json 2>&1 | tee stdout-macos.txt
+          exit ${PIPESTATUS[0]}
+
+      - name: Upload macOS results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bpm-macos
+          path: |
+            results-macos.json
+            stdout-macos.txt
+          if-no-files-found: warn
+
+  compare:
+    name: Compare BPM results (ubuntu-24.04)
+    needs: [windows, macos]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Setup Python
+        shell: bash
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+
+      - name: Download platform results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bpm-*
+          path: art
+
+      - name: Build comparative report
+        shell: bash
+        run: |
+          .venv/bin/python - <<'PYCMP'
+          import json
+          import os
+
+
+          def load(path):
+              if not os.path.exists(path):
+                  return None
+              with open(path, encoding="utf-8") as fh:
+                  return json.load(fh)
+
+
+          win = load("art/bpm-windows/results-windows.json")
+          mac = load("art/bpm-macos/results-macos.json")
+
+
+          def index_by(rec):
+              out = {}
+              if rec is None:
+                  return out
+              for r in rec["records"]:
+                  out[int(r["index"])] = r
+              return out
+
+
+          wmap = index_by(win)
+          mmap = index_by(mac)
+          indices = sorted(set(wmap) | set(mmap))
+
+          rows = []
+          for i in indices:
+              w = wmap.get(i, {})
+              m = mmap.get(i, {})
+              wr = w.get("bpm_raw")
+              mr = m.get("bpm_raw")
+              wc = w.get("bpm_rounded")
+              mc = m.get("bpm_rounded")
+              rows.append({
+                  "index": i,
+                  "identifier": w.get("identifier") or m.get("identifier"),
+                  "filename": w.get("filename") or m.get("filename"),
+                  "source_url": w.get("source_url") or m.get("source_url"),
+                  "license": w.get("license") or m.get("license"),
+                  "sha256_file": w.get("sha256_file") or m.get("sha256_file"),
+                  "sha256_match": bool(w.get("sha256_file") and w.get("sha256_file") == m.get("sha256_file")),
+                  "bpm_raw_windows": wr,
+                  "bpm_raw_macos": mr,
+                  "bpm_raw_abs_diff": (abs(wr - mr) if (wr is not None and mr is not None) else None),
+                  "bpm_rounded_windows": wc,
+                  "bpm_rounded_macos": mc,
+                  "bpm_rounded_abs_diff": (abs(wc - mc) if (wc is not None and mc is not None) else None),
+                  "bpm_curated_windows": w.get("bpm_curated"),
+                  "bpm_curated_macos": m.get("bpm_curated"),
+                  "bpm_curated_match": (w.get("bpm_curated") == m.get("bpm_curated")),
+                  "confidence_windows": w.get("bpm_confidence"),
+                  "confidence_macos": m.get("bpm_confidence"),
+                  "windows_ok": bool(w.get("ok")),
+                  "macos_ok": bool(m.get("ok")),
+                  "windows_error": w.get("error"),
+                  "macos_error": m.get("error"),
+              })
+
+          raws = [r["bpm_raw_abs_diff"] for r in rows if r["bpm_raw_abs_diff"] is not None]
+          rounds = [r["bpm_rounded_abs_diff"] for r in rows if r["bpm_rounded_abs_diff"] is not None]
+          curated_matches = sum(1 for r in rows if r["bpm_curated_match"])
+          summary = {
+              "total_tracks": len(rows),
+              "windows_ok": sum(1 for r in rows if r["windows_ok"]),
+              "macos_ok": sum(1 for r in rows if r["macos_ok"]),
+              "sha256_all_match": all(r["sha256_match"] for r in rows),
+              "bpm_raw_abs_diff_max": (max(raws) if raws else None),
+              "bpm_raw_abs_diff_mean": (sum(raws) / len(raws) if raws else None),
+              "bpm_rounded_identical": sum(1 for r in rows if r["bpm_rounded_abs_diff"] == 0),
+              "bpm_rounded_abs_diff_max": (max(rounds) if rounds else None),
+              "bpm_curated_match_count": curated_matches,
+              "platforms": {
+                  "windows": (None if win is None else {
+                      "runner_os": win.get("runner_os"), "runner_arch": win.get("runner_arch"),
+                      "essentia": win.get("essentia"), "numpy": win.get("numpy"), "python": win.get("python"),
+                  }),
+                  "macos": (None if mac is None else {
+                      "runner_os": mac.get("runner_os"), "runner_arch": mac.get("runner_arch"),
+                      "essentia": mac.get("essentia"), "numpy": mac.get("numpy"), "python": mac.get("python"),
+                  }),
+              },
+          }
+
+          report = {"summary": summary, "tracks": rows}
+          with open("bpm-comparison.json", "w", encoding="utf-8") as fh:
+              json.dump(report, fh, indent=2, sort_keys=True)
+
+          def f(x, nd=6):
+              return "None" if x is None else ("%." + str(nd) + "f") % x
+
+          print("PLATFORMS=%s" % json.dumps(summary["platforms"]))
+          print("SUMMARY=%s" % json.dumps(summary, sort_keys=True))
+          print("")
+          header = "IDX IDENTIFIER                          SHA256(12)    BPM_WIN     BPM_MAC     dRAW      RND_WIN RND_MAC dRND  CONF_WIN CONF_MAC CUR_WIN CUR_MAC"
+          print(header)
+          for r in rows:
+              print("%02d %-34s %s %s %s %s %4s %4s %4s %s %s %s %s" % (
+                  r["index"], (r["identifier"] or "")[:34],
+                  (r["sha256_file"] or "")[:12],
+                  f(r["bpm_raw_windows"]), f(r["bpm_raw_macos"]), f(r["bpm_raw_abs_diff"]),
+                  r["bpm_rounded_windows"], r["bpm_rounded_macos"], r["bpm_rounded_abs_diff"],
+                  f(r["confidence_windows"], 4), f(r["confidence_macos"], 4),
+                  r["bpm_curated_windows"], r["bpm_curated_macos"]))
+          print("")
+          print("BPM_COMPARISON_RESULT = COMPLETE")
+          PYCMP
+
+      - name: Upload comparison report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bpm-comparison
+          path: bpm-comparison.json
+          if-no-files-found: warn
