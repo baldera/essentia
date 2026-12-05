@@ -1,0 +1,597 @@
+name: Diagnose BPM Equivalence
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  EXPECTED_WAV_SHA256: 353f2c8271bd79ce8a0ded4cf0a1221afd2d6016764b0cd3b8c56579e8eafac9
+  WAV_NAME: synthetic-30s-44100-mono16.wav
+
+jobs:
+  prepare:
+    name: Prepare shared WAV and diagnostic script
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Generate single synthetic WAV instance and shared diagnostic script
+        shell: bash
+        run: |
+          python3 - <<'PYGEN'
+          import hashlib
+          import math
+          import struct
+          import wave
+
+          PATH = "synthetic-30s-44100-mono16.wav"
+          seconds = 30
+          sample_rate = 44100
+          beat = 0.5
+          frames = bytearray()
+          for index in range(sample_rate * seconds):
+              t = index / float(sample_rate)
+              tone = (0.10 * math.sin(2.0 * math.pi * 220.0 * t)
+                      + 0.08 * math.sin(2.0 * math.pi * 261.6256 * t)
+                      + 0.08 * math.sin(2.0 * math.pi * 329.6276 * t))
+              phase = t % beat
+              env = math.exp(-phase / 0.20)
+              kick = 0.5 * math.exp(-phase / 0.05) * math.sin(2.0 * math.pi * 60.0 * t)
+              value = env * tone + kick
+              if value > 1.0:
+                  value = 1.0
+              elif value < -1.0:
+                  value = -1.0
+              frames += struct.pack("<h", int(value * 32767))
+          with wave.open(PATH, "wb") as wav:
+              wav.setnchannels(1)
+              wav.setsampwidth(2)
+              wav.setframerate(sample_rate)
+              wav.writeframes(bytes(frames))
+          with open(PATH, "rb") as fh:
+              print("GENERATED_WAV_SHA256=%s" % hashlib.sha256(fh.read()).hexdigest())
+          PYGEN
+          cat > diagnose_bpm.py <<'PYDIAG'
+          #!/usr/bin/env python3
+          """ID-08F5E: isolate the origin of the RhythmExtractor2013 BPM divergence."""
+          import argparse
+          import hashlib
+          import json
+          import os
+          import platform
+          import sys
+          import time
+
+          import numpy as np
+
+
+          def sha256_file(path):
+              digest = hashlib.sha256()
+              with open(path, "rb") as fh:
+                  for chunk in iter(lambda: fh.read(1 << 20), b""):
+                      digest.update(chunk)
+              return digest.hexdigest()
+
+
+          def sha256_array(array):
+              return hashlib.sha256(np.ascontiguousarray(array, dtype=np.float32).tobytes()).hexdigest()
+
+
+          def main():
+              parser = argparse.ArgumentParser()
+              parser.add_argument("--wav", default="")
+              parser.add_argument("--input-pcm", default="")
+              parser.add_argument("--tag", required=True)
+              parser.add_argument("--out-dir", required=True)
+              args = parser.parse_args()
+
+              os.makedirs(args.out_dir, exist_ok=True)
+
+              import essentia
+              import essentia.standard as es
+
+              info = {
+                  "tag": args.tag,
+                  "platform": sys.platform,
+                  "machine": platform.machine(),
+                  "runner_os": os.environ.get("RUNNER_OS", ""),
+                  "runner_arch": os.environ.get("RUNNER_ARCH", ""),
+                  "essentia": getattr(essentia, "__version__", "unknown"),
+                  "numpy": np.__version__,
+                  "python": platform.python_version(),
+              }
+
+              if args.wav:
+                  started = time.monotonic()
+                  pcm = es.MonoLoader(filename=args.wav, sampleRate=44100)()
+                  info["monoloader_s"] = time.monotonic() - started
+                  pcm = np.asarray(pcm, dtype=np.float32)
+                  np.save(os.path.join(args.out_dir, "pcm-%s.npy" % args.tag), pcm)
+                  info["pcm_source"] = "MonoLoader(44100):%s" % args.wav
+                  info["wav_sha256"] = sha256_file(args.wav)
+              else:
+                  pcm = np.load(args.input_pcm).astype(np.float32)
+                  info["pcm_source"] = "file:%s" % args.input_pcm
+
+              info["pcm_len"] = int(pcm.shape[0])
+              info["pcm_sha256"] = sha256_array(pcm)
+              info["pcm_min"] = float(pcm.min())
+              info["pcm_max"] = float(pcm.max())
+              info["pcm_mean"] = float(np.asarray(pcm, dtype=np.float64).mean())
+              info["pcm_abs_mean"] = float(np.abs(np.asarray(pcm, dtype=np.float64)).mean())
+
+              started = time.monotonic()
+              bpm, ticks, confidence, estimates, intervals = es.RhythmExtractor2013(method="multifeature")(pcm)
+              info["rhythm_s"] = time.monotonic() - started
+
+              ticks = np.asarray(ticks, dtype=np.float32)
+              estimates = np.asarray(estimates, dtype=np.float32)
+              intervals = np.asarray(intervals, dtype=np.float32)
+              np.save(os.path.join(args.out_dir, "ticks-%s.npy" % args.tag), ticks)
+              np.save(os.path.join(args.out_dir, "estimates-%s.npy" % args.tag), estimates)
+
+              info.update({
+                  "bpm": float(bpm),
+                  "bpm_confidence": float(confidence),
+                  "ticks_len": int(ticks.shape[0]),
+                  "ticks_sha256": sha256_array(ticks),
+                  "ticks_sum": float(np.asarray(ticks, dtype=np.float64).sum()),
+                  "ticks_first": [float(x) for x in ticks[:8]],
+                  "estimates_len": int(estimates.shape[0]),
+                  "estimates_sum": float(np.asarray(estimates, dtype=np.float64).sum()),
+                  "intervals_len": int(intervals.shape[0]),
+                  "intervals_sum": float(np.asarray(intervals, dtype=np.float64).sum()),
+                  "checks": {
+                      "bpm_valid": bool(np.isfinite(float(bpm)) and float(bpm) > 0.0),
+                      "pcm_nonempty": bool(int(pcm.shape[0]) > 0),
+                      "ticks_nonempty": bool(int(ticks.shape[0]) > 0),
+                  },
+              })
+
+              with open(os.path.join(args.out_dir, "results-%s.json" % args.tag), "w", encoding="utf-8") as fh:
+                  json.dump(info, fh, indent=2, sort_keys=True)
+
+              print("TAG=%s OS=%s ARCH=%s MACHINE=%s" % (args.tag, info["runner_os"], info["runner_arch"], info["machine"]))
+              print("ESSENTIA=%s NUMPY=%s PYTHON=%s" % (info["essentia"], info["numpy"], info["python"]))
+              print("PCM_SRC=%s LEN=%d SHA256=%s" % (info["pcm_source"], info["pcm_len"], info["pcm_sha256"]))
+              print("BPM=%.9f CONF=%.9f TICKS=%d" % (bpm, confidence, ticks.shape[0]))
+              print("TICKS_SHA256=%s" % info["ticks_sha256"])
+              ok = all(info["checks"].values())
+              print("BPM_RESULT = %s" % ("PASS" if ok else "FAIL"))
+              return 0 if ok else 1
+
+
+          if __name__ == "__main__":
+              raise SystemExit(main())
+          PYDIAG
+          echo "WAV_SHA256=$(sha256sum "$WAV_NAME" | awk '{print $1}')"
+          echo "WAV_BYTES=$(wc -c < "$WAV_NAME")"
+          if [ "$(sha256sum "$WAV_NAME" | awk '{print $1}')" != "$EXPECTED_WAV_SHA256" ]; then
+            echo "SHARED_ASSET_RESULT = FAIL (synthetic WAV hash mismatch)"
+            exit 1
+          fi
+          echo "SHARED_ASSET_RESULT = PASS"
+
+      - name: Upload shared assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: assets
+          path: |
+            synthetic-30s-44100-mono16.wav
+            diagnose_bpm.py
+          if-no-files-found: error
+
+  windows-local:
+    name: Windows x64 - MonoLoader PCM + RhythmExtractor2013 (own PCM)
+    needs: prepare
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Setup Python 3.11.9 (x64)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11.9'
+          architecture: x64
+
+      - name: Download shared assets
+        uses: actions/download-artifact@v4
+        with:
+          name: assets
+
+      - name: Download validated wheel from run 47442155284
+        uses: actions/download-artifact@v4
+        with:
+          name: essentia-win-cp3.11.9
+          run-id: 47442155284
+          repository: baldera/essentia
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: wheel
+
+      - name: Install dependencies and validated wheel
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          if ($LASTEXITCODE -ne 0) { Write-Host "PIP_FAILED: pip upgrade (exit $LASTEXITCODE)"; exit 1 }
+          python -m pip install "six==1.17.0" "numpy==2.4.6"
+          if ($LASTEXITCODE -ne 0) { Write-Host "PIP_FAILED: six/numpy (exit $LASTEXITCODE)"; exit 1 }
+          $whl = Get-ChildItem wheel -Recurse -Filter *.whl -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $whl) { Write-Host "PIP_FAILED: artifact contained no wheel"; exit 1 }
+          Write-Host "WHEEL=$($whl.Name) SIZE=$($whl.Length)"
+          python -m pip install --no-deps $whl.FullName
+          if ($LASTEXITCODE -ne 0) { Write-Host "PIP_FAILED: wheel install (exit $LASTEXITCODE)"; exit 1 }
+
+      - name: Verify runner architecture (Windows)
+        shell: pwsh
+        run: |
+          $osArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+          $pyArch = (python -c "import platform;print(platform.machine())")
+          Write-Host "RUNNER_ARCH=$env:RUNNER_ARCH OS_ARCH=$osArch PY_ARCH=$pyArch"
+          if ($env:RUNNER_ARCH -ne "X64") { Write-Host "ARCH_CHECK=FAIL (runner $env:RUNNER_ARCH)"; exit 1 }
+          if ($osArch -ne "X64") { Write-Host "ARCH_CHECK=FAIL (os $osArch)"; exit 1 }
+          if ($pyArch -notmatch "AMD64") { Write-Host "ARCH_CHECK=FAIL (python $pyArch)"; exit 1 }
+          Write-Host "ARCH_CHECK=PASS"
+
+      - name: Run local diagnosis (Windows, own PCM)
+        shell: pwsh
+        run: |
+          $wavHash = (Get-FileHash "$env:WAV_NAME" -Algorithm SHA256).Hash.ToLower()
+          Write-Host "DOWNLOADED_WAV_SHA256=$wavHash"
+          if ($wavHash -ne $env:EXPECTED_WAV_SHA256) { Write-Host "SAME_WAVFILE=FAIL"; exit 1 }
+          Write-Host "SAME_WAVFILE=PASS"
+          python diagnose_bpm.py --wav "$env:WAV_NAME" --tag win-local --out-dir result-win-local 2>&1 | Tee-Object -FilePath stdout-win-local.txt
+          exit $LASTEXITCODE
+
+      - name: Upload Windows local results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bpm-win-local
+          path: |
+            result-win-local
+            stdout-win-local.txt
+          if-no-files-found: warn
+
+  macos-local:
+    name: macOS ARM64 - MonoLoader PCM + RhythmExtractor2013 (own PCM)
+    needs: prepare
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - name: Setup Python 3.11.9
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11.9'
+
+      - name: Download shared assets
+        uses: actions/download-artifact@v4
+        with:
+          name: assets
+
+      - name: Install Curated Lib macOS dependencies
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "essentia-tensorflow==2.1b6.dev1389" "numpy==2.4.6" "six==1.17.0"
+          python -m pip show essentia-tensorflow | sed -n '1,3p'
+
+      - name: Verify runner architecture (macOS)
+        shell: bash
+        run: |
+          echo "RUNNER_ARCH=$RUNNER_ARCH UNAME=$(uname -m)"
+          python -c "import platform;print('PY_MACHINE='+platform.machine());print('PY_ARCH='+platform.architecture()[0])"
+          if [ "$RUNNER_ARCH" != "ARM64" ]; then echo "ARCH_CHECK=FAIL (runner $RUNNER_ARCH)"; exit 1; fi
+          if [ "$(uname -m)" != "arm64" ]; then echo "ARCH_CHECK=FAIL (uname $(uname -m))"; exit 1; fi
+          if [ "$(python -c 'import platform;print(platform.machine())')" != "arm64" ]; then echo "ARCH_CHECK=FAIL (python not arm64)"; exit 1; fi
+          echo "ARCH_CHECK=PASS"
+
+      - name: Run local diagnosis (macOS, own PCM)
+        shell: bash
+        run: |
+          WAVH=$(shasum -a 256 "$WAV_NAME" | awk '{print $1}')
+          echo "DOWNLOADED_WAV_SHA256=$WAVH"
+          if [ "$WAVH" != "$EXPECTED_WAV_SHA256" ]; then echo "SAME_WAVFILE=FAIL"; exit 1; fi
+          echo "SAME_WAVFILE=PASS"
+          python diagnose_bpm.py --wav "$WAV_NAME" --tag mac-local --out-dir result-mac-local 2>&1 | tee stdout-mac-local.txt
+          exit ${PIPESTATUS[0]}
+
+      - name: Upload macOS local results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bpm-mac-local
+          path: |
+            result-mac-local
+            stdout-mac-local.txt
+          if-no-files-found: warn
+
+  windows-on-macos-pcm:
+    name: Windows x64 - RhythmExtractor2013 on shared macOS PCM
+    needs: [windows-local, macos-local]
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Setup Python 3.11.9 (x64)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11.9'
+          architecture: x64
+
+      - name: Download validated wheel from run 47442155284
+        uses: actions/download-artifact@v4
+        with:
+          name: essentia-win-cp3.11.9
+          run-id: 47442155284
+          repository: baldera/essentia
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: wheel
+
+      - name: Download macOS PCM (shared array)
+        uses: actions/download-artifact@v4
+        with:
+          name: bpm-mac-local
+          path: remote
+
+      - name: Install dependencies and validated wheel
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          if ($LASTEXITCODE -ne 0) { Write-Host "PIP_FAILED: pip upgrade (exit $LASTEXITCODE)"; exit 1 }
+          python -m pip install "six==1.17.0" "numpy==2.4.6"
+          if ($LASTEXITCODE -ne 0) { Write-Host "PIP_FAILED: six/numpy (exit $LASTEXITCODE)"; exit 1 }
+          $whl = Get-ChildItem wheel -Recurse -Filter *.whl -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $whl) { Write-Host "PIP_FAILED: artifact contained no wheel"; exit 1 }
+          Write-Host "WHEEL=$($whl.Name) SIZE=$($whl.Length)"
+          python -m pip install --no-deps $whl.FullName
+          if ($LASTEXITCODE -ne 0) { Write-Host "PIP_FAILED: wheel install (exit $LASTEXITCODE)"; exit 1 }
+
+      - name: Verify runner architecture (Windows)
+        shell: pwsh
+        run: |
+          $pyArch = (python -c "import platform;print(platform.machine())")
+          Write-Host "RUNNER_ARCH=$env:RUNNER_ARCH PY_ARCH=$pyArch"
+          if ($env:RUNNER_ARCH -ne "X64") { Write-Host "ARCH_CHECK=FAIL (runner $env:RUNNER_ARCH)"; exit 1 }
+          if ($pyArch -notmatch "AMD64") { Write-Host "ARCH_CHECK=FAIL (python $pyArch)"; exit 1 }
+          Write-Host "ARCH_CHECK=PASS"
+
+      - name: Run diagnosis on shared macOS PCM (Windows)
+        shell: pwsh
+        run: |
+          $pcm = "remote/result-mac-local/pcm-mac-local.npy"
+          if (-not (Test-Path $pcm)) { Write-Host "SHARED_PCM=FAIL (not found)"; exit 1 }
+          Write-Host "SHARED_PCM_FOUND=$pcm"
+          python diagnose_bpm.py --input-pcm $pcm --tag win-on-mac --out-dir result-win-on-mac 2>&1 | Tee-Object -FilePath stdout-win-on-mac.txt
+          exit $LASTEXITCODE
+
+      - name: Upload Windows on macOS PCM results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bpm-win-on-mac
+          path: |
+            result-win-on-mac
+            stdout-win-on-mac.txt
+          if-no-files-found: warn
+
+  macos-on-windows-pcm:
+    name: macOS ARM64 - RhythmExtractor2013 on shared Windows PCM
+    needs: [windows-local, macos-local]
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - name: Setup Python 3.11.9
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11.9'
+
+      - name: Download Windows PCM (shared array)
+        uses: actions/download-artifact@v4
+        with:
+          name: bpm-win-local
+          path: remote
+
+      - name: Install Curated Lib macOS dependencies
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "essentia-tensorflow==2.1b6.dev1389" "numpy==2.4.6" "six==1.17.0"
+          python -m pip show essentia-tensorflow | sed -n '1,3p'
+
+      - name: Verify runner architecture (macOS)
+        shell: bash
+        run: |
+          echo "RUNNER_ARCH=$RUNNER_ARCH UNAME=$(uname -m)"
+          if [ "$RUNNER_ARCH" != "ARM64" ]; then echo "ARCH_CHECK=FAIL (runner $RUNNER_ARCH)"; exit 1; fi
+          if [ "$(uname -m)" != "arm64" ]; then echo "ARCH_CHECK=FAIL (uname $(uname -m))"; exit 1; fi
+          echo "ARCH_CHECK=PASS"
+
+      - name: Run diagnosis on shared Windows PCM (macOS)
+        shell: bash
+        run: |
+          PCM="remote/result-win-local/pcm-win-local.npy"
+          if [ ! -f "$PCM" ]; then echo "SHARED_PCM=FAIL (not found)"; exit 1; fi
+          echo "SHARED_PCM_FOUND=$PCM"
+          python diagnose_bpm.py --input-pcm "$PCM" --tag mac-on-win --out-dir result-mac-on-win 2>&1 | tee stdout-mac-on-win.txt
+          exit ${PIPESTATUS[0]}
+
+      - name: Upload macOS on Windows PCM results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bpm-mac-on-win
+          path: |
+            result-mac-on-win
+            stdout-mac-on-win.txt
+          if-no-files-found: warn
+
+  compare:
+    name: Compare BPM diagnosis (ubuntu-24.04)
+    needs: [windows-local, macos-local, windows-on-macos-pcm, macos-on-windows-pcm]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Setup Python and numpy
+        shell: bash
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install "numpy==2.4.6"
+
+      - name: Download all result artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bpm-*
+          path: art
+
+      - name: Compare PCM and BPM results
+        shell: bash
+        run: |
+          .venv/bin/python - <<'PYCMP'
+          import json
+          import os
+
+          import numpy as np
+
+          TAGS = ["win-local", "mac-local", "win-on-mac", "mac-on-win"]
+
+
+          def base(tag):
+              return "art/bpm-%s/result-%s" % (tag, tag)
+
+
+          def load_json(tag):
+              with open(os.path.join(base(tag), "results-%s.json" % tag), encoding="utf-8") as fh:
+                  return json.load(fh)
+
+
+          def load_array(tag, name):
+              return np.load(os.path.join(base(tag), "%s-%s.npy" % (name, tag)))
+
+
+          def diff(a, b):
+              a = np.asarray(a, dtype=np.float64)
+              b = np.asarray(b, dtype=np.float64)
+              if a.shape != b.shape:
+                  return {"shape_a": list(a.shape), "shape_b": list(b.shape), "comparable": False}
+              d = np.abs(a - b)
+              return {
+                  "comparable": True,
+                  "max_abs_diff": float(d.max()),
+                  "mean_abs_diff": float(d.mean()),
+                  "rmse": float(np.sqrt((d ** 2).mean())),
+                  "identical_float32": bool(np.array_equal(a.astype(np.float32), b.astype(np.float32))),
+              }
+
+
+          R = {tag: load_json(tag) for tag in TAGS}
+          pcm_win = load_array("win-local", "pcm")
+          pcm_mac = load_array("mac-local", "pcm")
+
+          report = {
+              "pcm": {
+                  "win_len": R["win-local"]["pcm_len"],
+                  "mac_len": R["mac-local"]["pcm_len"],
+                  "win_sha256": R["win-local"]["pcm_sha256"],
+                  "mac_sha256": R["mac-local"]["pcm_sha256"],
+                  "identical": bool(R["win-local"]["pcm_sha256"] == R["mac-local"]["pcm_sha256"]),
+                  "diff_win_vs_mac": diff(pcm_win, pcm_mac),
+                  "win_stats": {
+                      "min": R["win-local"]["pcm_min"], "max": R["win-local"]["pcm_max"],
+                      "mean": R["win-local"]["pcm_mean"], "abs_mean": R["win-local"]["pcm_abs_mean"],
+                  },
+                  "mac_stats": {
+                      "min": R["mac-local"]["pcm_min"], "max": R["mac-local"]["pcm_max"],
+                      "mean": R["mac-local"]["pcm_mean"], "abs_mean": R["mac-local"]["pcm_abs_mean"],
+                  },
+              },
+              "bpm": {
+                  "win_on_pcm_win": R["win-local"]["bpm"],
+                  "mac_on_pcm_win": R["mac-on-win"]["bpm"],
+                  "mac_on_pcm_mac": R["mac-local"]["bpm"],
+                  "win_on_pcm_mac": R["win-on-mac"]["bpm"],
+              },
+              "confidence": {
+                  "win_on_pcm_win": R["win-local"]["bpm_confidence"],
+                  "mac_on_pcm_win": R["mac-on-win"]["bpm_confidence"],
+                  "mac_on_pcm_mac": R["mac-local"]["bpm_confidence"],
+                  "win_on_pcm_mac": R["win-on-mac"]["bpm_confidence"],
+              },
+              "same_input": {
+                  "on_pcm_win": {
+                      "bpm_abs_diff": abs(R["win-local"]["bpm"] - R["mac-on-win"]["bpm"]),
+                      "confidence_abs_diff": abs(R["win-local"]["bpm_confidence"] - R["mac-on-win"]["bpm_confidence"]),
+                      "ticks_len_win": R["win-local"]["ticks_len"],
+                      "ticks_len_mac": R["mac-on-win"]["ticks_len"],
+                      "ticks_diff": diff(load_array("win-local", "ticks"), load_array("mac-on-win", "ticks")),
+                  },
+                  "on_pcm_mac": {
+                      "bpm_abs_diff": abs(R["mac-local"]["bpm"] - R["win-on-mac"]["bpm"]),
+                      "confidence_abs_diff": abs(R["mac-local"]["bpm_confidence"] - R["win-on-mac"]["bpm_confidence"]),
+                      "ticks_len_win": R["win-on-mac"]["ticks_len"],
+                      "ticks_len_mac": R["mac-local"]["ticks_len"],
+                      "ticks_diff": diff(load_array("mac-local", "ticks"), load_array("win-on-mac", "ticks")),
+                  },
+              },
+              "platform_effect_input_swap": {
+                  "win_diff_across_inputs": abs(R["win-local"]["bpm"] - R["win-on-mac"]["bpm"]),
+                  "mac_diff_across_inputs": abs(R["mac-local"]["bpm"] - R["mac-on-win"]["bpm"]),
+              },
+              "cross_platform": {
+                  "win_local_vs_mac_local": abs(R["win-local"]["bpm"] - R["mac-local"]["bpm"]),
+                  "win_on_mac_vs_mac_on_win": abs(R["win-on-mac"]["bpm"] - R["mac-on-win"]["bpm"]),
+              },
+              "detail": {
+                  tag: {
+                      "pcm_source": R[tag]["pcm_source"],
+                      "pcm_sha256": R[tag]["pcm_sha256"],
+                      "pcm_len": R[tag]["pcm_len"],
+                      "bpm": R[tag]["bpm"],
+                      "bpm_confidence": R[tag]["bpm_confidence"],
+                      "ticks_len": R[tag]["ticks_len"],
+                      "ticks_sha256": R[tag]["ticks_sha256"],
+                      "estimates_len": R[tag]["estimates_len"],
+                      "estimates_sum": R[tag]["estimates_sum"],
+                      "intervals_len": R[tag]["intervals_len"],
+                      "rhythm_s": R[tag]["rhythm_s"],
+                      "runner_os": R[tag]["runner_os"],
+                      "runner_arch": R[tag]["runner_arch"],
+                      "essentia": R[tag]["essentia"],
+                      "numpy": R[tag]["numpy"],
+                  }
+                  for tag in TAGS
+              },
+          }
+
+          with open("bpm-diagnosis.json", "w", encoding="utf-8") as fh:
+              json.dump(report, fh, indent=2, sort_keys=True)
+
+          print("PCM_IDENTICAL=%s (win=%s mac=%s)" % (
+              report["pcm"]["identical"], report["pcm"]["win_sha256"], report["pcm"]["mac_sha256"]))
+          print("PCM_DIFF=%s" % json.dumps(report["pcm"]["diff_win_vs_mac"]))
+          print("BPM win_on_pcm_win=%.9f  mac_on_pcm_win=%.9f  mac_on_pcm_mac=%.9f  win_on_pcm_mac=%.9f" % (
+              R["win-local"]["bpm"], R["mac-on-win"]["bpm"], R["mac-local"]["bpm"], R["win-on-mac"]["bpm"]))
+          print("CONF win_on_pcm_win=%.9f mac_on_pcm_win=%.9f mac_on_pcm_mac=%.9f win_on_pcm_mac=%.9f" % (
+              R["win-local"]["bpm_confidence"], R["mac-on-win"]["bpm_confidence"],
+              R["mac-local"]["bpm_confidence"], R["win-on-mac"]["bpm_confidence"]))
+          print("SAME_INPUT on_pcm_win: bpm_delta=%.9f ticks=%s" % (
+              report["same_input"]["on_pcm_win"]["bpm_abs_diff"],
+              json.dumps(report["same_input"]["on_pcm_win"]["ticks_diff"])))
+          print("SAME_INPUT on_pcm_mac: bpm_delta=%.9f ticks=%s" % (
+              report["same_input"]["on_pcm_mac"]["bpm_abs_diff"],
+              json.dumps(report["same_input"]["on_pcm_mac"]["ticks_diff"])))
+          print("PLATFORM_EFFECT win_diff_across_inputs=%.9f mac_diff_across_inputs=%.9f" % (
+              report["platform_effect_input_swap"]["win_diff_across_inputs"],
+              report["platform_effect_input_swap"]["mac_diff_across_inputs"]))
+          print("CROSS_PLATFORM=%s" % json.dumps(report["cross_platform"]))
+          print("DIAGNOSIS_RESULT = COMPLETE")
+          print(json.dumps(report, indent=2, sort_keys=True))
+          PYCMP
+
+      - name: Upload BPM diagnosis report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bpm-equivalence-report
+          path: bpm-diagnosis.json
+          if-no-files-found: warn
