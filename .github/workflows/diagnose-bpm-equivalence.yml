@@ -57,12 +57,16 @@ jobs:
           #!/usr/bin/env python3
           """ID-08F5E: isolate the origin of the RhythmExtractor2013 BPM divergence."""
           import argparse
+          import faulthandler
           import hashlib
           import json
           import os
           import platform
           import sys
           import time
+          import traceback
+
+          faulthandler.enable()
 
           import numpy as np
 
@@ -88,9 +92,18 @@ jobs:
               args = parser.parse_args()
 
               os.makedirs(args.out_dir, exist_ok=True)
+              progress_path = os.path.join(args.out_dir, "progress-%s.txt" % args.tag)
 
+              def log(message):
+                  with open(progress_path, "a", encoding="utf-8") as fh:
+                      fh.write("%s\n" % message)
+                      fh.flush()
+                  print("PROGRESS: %s" % message, flush=True)
+
+              log("start")
               import essentia
               import essentia.standard as es
+              log("essentia imported %s" % getattr(essentia, "__version__", "unknown"))
 
               info = {
                   "tag": args.tag,
@@ -104,6 +117,7 @@ jobs:
               }
 
               if args.wav:
+                  log("before MonoLoader")
                   started = time.monotonic()
                   pcm = es.MonoLoader(filename=args.wav, sampleRate=44100)()
                   info["monoloader_s"] = time.monotonic() - started
@@ -111,9 +125,12 @@ jobs:
                   np.save(os.path.join(args.out_dir, "pcm-%s.npy" % args.tag), pcm)
                   info["pcm_source"] = "MonoLoader(44100):%s" % args.wav
                   info["wav_sha256"] = sha256_file(args.wav)
+                  log("after MonoLoader len=%d" % pcm.shape[0])
               else:
+                  log("before np.load %s" % args.input_pcm)
                   pcm = np.load(args.input_pcm).astype(np.float32)
                   info["pcm_source"] = "file:%s" % args.input_pcm
+                  log("after np.load len=%d" % pcm.shape[0])
 
               info["pcm_len"] = int(pcm.shape[0])
               info["pcm_sha256"] = sha256_array(pcm)
@@ -122,9 +139,11 @@ jobs:
               info["pcm_mean"] = float(np.asarray(pcm, dtype=np.float64).mean())
               info["pcm_abs_mean"] = float(np.abs(np.asarray(pcm, dtype=np.float64)).mean())
 
+              log("before RhythmExtractor2013 len=%d" % info["pcm_len"])
               started = time.monotonic()
               bpm, ticks, confidence, estimates, intervals = es.RhythmExtractor2013(method="multifeature")(pcm)
               info["rhythm_s"] = time.monotonic() - started
+              log("after RhythmExtractor2013 bpm=%.9f" % float(bpm))
 
               ticks = np.asarray(ticks, dtype=np.float32)
               estimates = np.asarray(estimates, dtype=np.float32)
@@ -159,12 +178,19 @@ jobs:
               print("BPM=%.9f CONF=%.9f TICKS=%d" % (bpm, confidence, ticks.shape[0]))
               print("TICKS_SHA256=%s" % info["ticks_sha256"])
               ok = all(info["checks"].values())
-              print("BPM_RESULT = %s" % ("PASS" if ok else "FAIL"))
+              print("BPM_RESULT = %s" % ("PASS" if ok else "FAIL"), flush=True)
+              log("done ok=%s" % ok)
               return 0 if ok else 1
 
 
           if __name__ == "__main__":
-              raise SystemExit(main())
+              try:
+                  raise SystemExit(main())
+              except SystemExit:
+                  raise
+              except BaseException:
+                  traceback.print_exc()
+                  raise
           PYDIAG
           echo "WAV_SHA256=$(sha256sum "$WAV_NAME" | awk '{print $1}')"
           echo "WAV_BYTES=$(wc -c < "$WAV_NAME")"
@@ -240,7 +266,7 @@ jobs:
           Write-Host "DOWNLOADED_WAV_SHA256=$wavHash"
           if ($wavHash -ne $env:EXPECTED_WAV_SHA256) { Write-Host "SAME_WAVFILE=FAIL"; exit 1 }
           Write-Host "SAME_WAVFILE=PASS"
-          python diagnose_bpm.py --wav "$env:WAV_NAME" --tag win-local --out-dir result-win-local 2>&1 | Tee-Object -FilePath stdout-win-local.txt
+          python -u -X faulthandler diagnose_bpm.py --wav "$env:WAV_NAME" --tag win-local --out-dir result-win-local 2>&1 | Tee-Object -FilePath stdout-win-local.txt
           exit $LASTEXITCODE
 
       - name: Upload Windows local results
@@ -293,7 +319,7 @@ jobs:
           echo "DOWNLOADED_WAV_SHA256=$WAVH"
           if [ "$WAVH" != "$EXPECTED_WAV_SHA256" ]; then echo "SAME_WAVFILE=FAIL"; exit 1; fi
           echo "SAME_WAVFILE=PASS"
-          python diagnose_bpm.py --wav "$WAV_NAME" --tag mac-local --out-dir result-mac-local 2>&1 | tee stdout-mac-local.txt
+          python -u -X faulthandler diagnose_bpm.py --wav "$WAV_NAME" --tag mac-local --out-dir result-mac-local 2>&1 | tee stdout-mac-local.txt
           exit ${PIPESTATUS[0]}
 
       - name: Upload macOS local results
@@ -366,7 +392,8 @@ jobs:
           $pcm = "remote/result-mac-local/pcm-mac-local.npy"
           if (-not (Test-Path $pcm)) { Write-Host "SHARED_PCM=FAIL (not found)"; exit 1 }
           Write-Host "SHARED_PCM_FOUND=$pcm"
-          python diagnose_bpm.py --input-pcm $pcm --tag win-on-mac --out-dir result-win-on-mac 2>&1 | Tee-Object -FilePath stdout-win-on-mac.txt
+          Copy-Item $pcm shared-mac-pcm.npy -Force
+          python -u -X faulthandler diagnose_bpm.py --input-pcm shared-mac-pcm.npy --tag win-on-mac --out-dir result-win-on-mac 2>&1 | Tee-Object -FilePath stdout-win-on-mac.txt
           exit $LASTEXITCODE
 
       - name: Upload Windows on macOS PCM results
@@ -422,7 +449,8 @@ jobs:
           PCM="remote/result-win-local/pcm-win-local.npy"
           if [ ! -f "$PCM" ]; then echo "SHARED_PCM=FAIL (not found)"; exit 1; fi
           echo "SHARED_PCM_FOUND=$PCM"
-          python diagnose_bpm.py --input-pcm "$PCM" --tag mac-on-win --out-dir result-mac-on-win 2>&1 | tee stdout-mac-on-win.txt
+          cp "$PCM" shared-win-pcm.npy
+          python -u -X faulthandler diagnose_bpm.py --input-pcm shared-win-pcm.npy --tag mac-on-win --out-dir result-mac-on-win 2>&1 | tee stdout-mac-on-win.txt
           exit ${PIPESTATUS[0]}
 
       - name: Upload macOS on Windows PCM results
@@ -438,6 +466,7 @@ jobs:
   compare:
     name: Compare BPM diagnosis (ubuntu-24.04)
     needs: [windows-local, macos-local, windows-on-macos-pcm, macos-on-windows-pcm]
+    if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -471,15 +500,23 @@ jobs:
 
 
           def load_json(tag):
-              with open(os.path.join(base(tag), "results-%s.json" % tag), encoding="utf-8") as fh:
+              path = os.path.join(base(tag), "results-%s.json" % tag)
+              if not os.path.exists(path):
+                  return None
+              with open(path, encoding="utf-8") as fh:
                   return json.load(fh)
 
 
           def load_array(tag, name):
-              return np.load(os.path.join(base(tag), "%s-%s.npy" % (name, tag)))
+              path = os.path.join(base(tag), "%s-%s.npy" % (name, tag))
+              if not os.path.exists(path):
+                  return None
+              return np.load(path)
 
 
           def diff(a, b):
+              if a is None or b is None:
+                  return {"comparable": False, "reason": "missing_input"}
               a = np.asarray(a, dtype=np.float64)
               b = np.asarray(b, dtype=np.float64)
               if a.shape != b.shape:
@@ -495,64 +532,77 @@ jobs:
 
 
           R = {tag: load_json(tag) for tag in TAGS}
+
+
+          def g(tag, key):
+              return R[tag][key] if R[tag] is not None else None
+
+
+          def sub(a, b):
+              if a is None or b is None:
+                  return None
+              return float(abs(a - b))
+
+
           pcm_win = load_array("win-local", "pcm")
           pcm_mac = load_array("mac-local", "pcm")
 
           report = {
+              "availability": {tag: R[tag] is not None for tag in TAGS},
               "pcm": {
-                  "win_len": R["win-local"]["pcm_len"],
-                  "mac_len": R["mac-local"]["pcm_len"],
-                  "win_sha256": R["win-local"]["pcm_sha256"],
-                  "mac_sha256": R["mac-local"]["pcm_sha256"],
-                  "identical": bool(R["win-local"]["pcm_sha256"] == R["mac-local"]["pcm_sha256"]),
+                  "win_len": g("win-local", "pcm_len"),
+                  "mac_len": g("mac-local", "pcm_len"),
+                  "win_sha256": g("win-local", "pcm_sha256"),
+                  "mac_sha256": g("mac-local", "pcm_sha256"),
+                  "identical": bool(g("win-local", "pcm_sha256") == g("mac-local", "pcm_sha256")),
                   "diff_win_vs_mac": diff(pcm_win, pcm_mac),
                   "win_stats": {
-                      "min": R["win-local"]["pcm_min"], "max": R["win-local"]["pcm_max"],
-                      "mean": R["win-local"]["pcm_mean"], "abs_mean": R["win-local"]["pcm_abs_mean"],
+                      "min": g("win-local", "pcm_min"), "max": g("win-local", "pcm_max"),
+                      "mean": g("win-local", "pcm_mean"), "abs_mean": g("win-local", "pcm_abs_mean"),
                   },
                   "mac_stats": {
-                      "min": R["mac-local"]["pcm_min"], "max": R["mac-local"]["pcm_max"],
-                      "mean": R["mac-local"]["pcm_mean"], "abs_mean": R["mac-local"]["pcm_abs_mean"],
+                      "min": g("mac-local", "pcm_min"), "max": g("mac-local", "pcm_max"),
+                      "mean": g("mac-local", "pcm_mean"), "abs_mean": g("mac-local", "pcm_abs_mean"),
                   },
               },
               "bpm": {
-                  "win_on_pcm_win": R["win-local"]["bpm"],
-                  "mac_on_pcm_win": R["mac-on-win"]["bpm"],
-                  "mac_on_pcm_mac": R["mac-local"]["bpm"],
-                  "win_on_pcm_mac": R["win-on-mac"]["bpm"],
+                  "win_on_pcm_win": g("win-local", "bpm"),
+                  "mac_on_pcm_win": g("mac-on-win", "bpm"),
+                  "mac_on_pcm_mac": g("mac-local", "bpm"),
+                  "win_on_pcm_mac": g("win-on-mac", "bpm"),
               },
               "confidence": {
-                  "win_on_pcm_win": R["win-local"]["bpm_confidence"],
-                  "mac_on_pcm_win": R["mac-on-win"]["bpm_confidence"],
-                  "mac_on_pcm_mac": R["mac-local"]["bpm_confidence"],
-                  "win_on_pcm_mac": R["win-on-mac"]["bpm_confidence"],
+                  "win_on_pcm_win": g("win-local", "bpm_confidence"),
+                  "mac_on_pcm_win": g("mac-on-win", "bpm_confidence"),
+                  "mac_on_pcm_mac": g("mac-local", "bpm_confidence"),
+                  "win_on_pcm_mac": g("win-on-mac", "bpm_confidence"),
               },
               "same_input": {
                   "on_pcm_win": {
-                      "bpm_abs_diff": abs(R["win-local"]["bpm"] - R["mac-on-win"]["bpm"]),
-                      "confidence_abs_diff": abs(R["win-local"]["bpm_confidence"] - R["mac-on-win"]["bpm_confidence"]),
-                      "ticks_len_win": R["win-local"]["ticks_len"],
-                      "ticks_len_mac": R["mac-on-win"]["ticks_len"],
+                      "bpm_abs_diff": sub(g("win-local", "bpm"), g("mac-on-win", "bpm")),
+                      "confidence_abs_diff": sub(g("win-local", "bpm_confidence"), g("mac-on-win", "bpm_confidence")),
+                      "ticks_len_win": g("win-local", "ticks_len"),
+                      "ticks_len_mac": g("mac-on-win", "ticks_len"),
                       "ticks_diff": diff(load_array("win-local", "ticks"), load_array("mac-on-win", "ticks")),
                   },
                   "on_pcm_mac": {
-                      "bpm_abs_diff": abs(R["mac-local"]["bpm"] - R["win-on-mac"]["bpm"]),
-                      "confidence_abs_diff": abs(R["mac-local"]["bpm_confidence"] - R["win-on-mac"]["bpm_confidence"]),
-                      "ticks_len_win": R["win-on-mac"]["ticks_len"],
-                      "ticks_len_mac": R["mac-local"]["ticks_len"],
+                      "bpm_abs_diff": sub(g("mac-local", "bpm"), g("win-on-mac", "bpm")),
+                      "confidence_abs_diff": sub(g("mac-local", "bpm_confidence"), g("win-on-mac", "bpm_confidence")),
+                      "ticks_len_win": g("win-on-mac", "ticks_len"),
+                      "ticks_len_mac": g("mac-local", "ticks_len"),
                       "ticks_diff": diff(load_array("mac-local", "ticks"), load_array("win-on-mac", "ticks")),
                   },
               },
               "platform_effect_input_swap": {
-                  "win_diff_across_inputs": abs(R["win-local"]["bpm"] - R["win-on-mac"]["bpm"]),
-                  "mac_diff_across_inputs": abs(R["mac-local"]["bpm"] - R["mac-on-win"]["bpm"]),
+                  "win_diff_across_inputs": sub(g("win-local", "bpm"), g("win-on-mac", "bpm")),
+                  "mac_diff_across_inputs": sub(g("mac-local", "bpm"), g("mac-on-win", "bpm")),
               },
               "cross_platform": {
-                  "win_local_vs_mac_local": abs(R["win-local"]["bpm"] - R["mac-local"]["bpm"]),
-                  "win_on_mac_vs_mac_on_win": abs(R["win-on-mac"]["bpm"] - R["mac-on-win"]["bpm"]),
+                  "win_local_vs_mac_local": sub(g("win-local", "bpm"), g("mac-local", "bpm")),
+                  "win_on_mac_vs_mac_on_win": sub(g("win-on-mac", "bpm"), g("mac-on-win", "bpm")),
               },
               "detail": {
-                  tag: {
+                  tag: (None if R[tag] is None else {
                       "pcm_source": R[tag]["pcm_source"],
                       "pcm_sha256": R[tag]["pcm_sha256"],
                       "pcm_len": R[tag]["pcm_len"],
@@ -568,7 +618,7 @@ jobs:
                       "runner_arch": R[tag]["runner_arch"],
                       "essentia": R[tag]["essentia"],
                       "numpy": R[tag]["numpy"],
-                  }
+                  })
                   for tag in TAGS
               },
           }
@@ -576,23 +626,30 @@ jobs:
           with open("bpm-diagnosis.json", "w", encoding="utf-8") as fh:
               json.dump(report, fh, indent=2, sort_keys=True)
 
+
+          def f(x):
+              return "None" if x is None else "%.9f" % x
+
+
+          print("AVAILABILITY=%s" % json.dumps(report["availability"]))
           print("PCM_IDENTICAL=%s (win=%s mac=%s)" % (
               report["pcm"]["identical"], report["pcm"]["win_sha256"], report["pcm"]["mac_sha256"]))
           print("PCM_DIFF=%s" % json.dumps(report["pcm"]["diff_win_vs_mac"]))
-          print("BPM win_on_pcm_win=%.9f  mac_on_pcm_win=%.9f  mac_on_pcm_mac=%.9f  win_on_pcm_mac=%.9f" % (
-              R["win-local"]["bpm"], R["mac-on-win"]["bpm"], R["mac-local"]["bpm"], R["win-on-mac"]["bpm"]))
-          print("CONF win_on_pcm_win=%.9f mac_on_pcm_win=%.9f mac_on_pcm_mac=%.9f win_on_pcm_mac=%.9f" % (
-              R["win-local"]["bpm_confidence"], R["mac-on-win"]["bpm_confidence"],
-              R["mac-local"]["bpm_confidence"], R["win-on-mac"]["bpm_confidence"]))
-          print("SAME_INPUT on_pcm_win: bpm_delta=%.9f ticks=%s" % (
-              report["same_input"]["on_pcm_win"]["bpm_abs_diff"],
+          print("BPM win_on_pcm_win=%s mac_on_pcm_win=%s mac_on_pcm_mac=%s win_on_pcm_mac=%s" % (
+              f(g("win-local", "bpm")), f(g("mac-on-win", "bpm")),
+              f(g("mac-local", "bpm")), f(g("win-on-mac", "bpm"))))
+          print("CONF win_on_pcm_win=%s mac_on_pcm_win=%s mac_on_pcm_mac=%s win_on_pcm_mac=%s" % (
+              f(g("win-local", "bpm_confidence")), f(g("mac-on-win", "bpm_confidence")),
+              f(g("mac-local", "bpm_confidence")), f(g("win-on-mac", "bpm_confidence"))))
+          print("SAME_INPUT on_pcm_win: bpm_delta=%s ticks=%s" % (
+              f(report["same_input"]["on_pcm_win"]["bpm_abs_diff"]),
               json.dumps(report["same_input"]["on_pcm_win"]["ticks_diff"])))
-          print("SAME_INPUT on_pcm_mac: bpm_delta=%.9f ticks=%s" % (
-              report["same_input"]["on_pcm_mac"]["bpm_abs_diff"],
+          print("SAME_INPUT on_pcm_mac: bpm_delta=%s ticks=%s" % (
+              f(report["same_input"]["on_pcm_mac"]["bpm_abs_diff"]),
               json.dumps(report["same_input"]["on_pcm_mac"]["ticks_diff"])))
-          print("PLATFORM_EFFECT win_diff_across_inputs=%.9f mac_diff_across_inputs=%.9f" % (
-              report["platform_effect_input_swap"]["win_diff_across_inputs"],
-              report["platform_effect_input_swap"]["mac_diff_across_inputs"]))
+          print("PLATFORM_EFFECT win_diff_across_inputs=%s mac_diff_across_inputs=%s" % (
+              f(report["platform_effect_input_swap"]["win_diff_across_inputs"]),
+              f(report["platform_effect_input_swap"]["mac_diff_across_inputs"])))
           print("CROSS_PLATFORM=%s" % json.dumps(report["cross_platform"]))
           print("DIAGNOSIS_RESULT = COMPLETE")
           print(json.dumps(report, indent=2, sort_keys=True))
