@@ -1,0 +1,534 @@
+name: Compare Platform Analysis
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  EXPECTED_WAV_SHA256: 353f2c8271bd79ce8a0ded4cf0a1221afd2d6016764b0cd3b8c56579e8eafac9
+  EXPECTED_MODEL_PB_SHA256: 3ed9af50d5367c0b9c795b294b00e7599e4943244f4cbd376869f3bfc87721b1
+  EXPECTED_MODEL_JSON_SHA256: a35003202384735c33154e20264267f9941705218a7b93202b655a1d408d4ff6
+  WAV_NAME: synthetic-30s-44100-mono16.wav
+
+jobs:
+  prepare:
+    name: Prepare shared synthetic WAV
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Generate single synthetic WAV instance and shared analysis script
+        shell: bash
+        run: |
+          python3 - <<'PYGEN'
+          import hashlib
+          import math
+          import struct
+          import wave
+
+          PATH = "synthetic-30s-44100-mono16.wav"
+          seconds = 30
+          sample_rate = 44100
+          beat = 0.5
+          frames = bytearray()
+          for index in range(sample_rate * seconds):
+              t = index / float(sample_rate)
+              tone = (0.10 * math.sin(2.0 * math.pi * 220.0 * t)
+                      + 0.08 * math.sin(2.0 * math.pi * 261.6256 * t)
+                      + 0.08 * math.sin(2.0 * math.pi * 329.6276 * t))
+              phase = t % beat
+              env = math.exp(-phase / 0.20)
+              kick = 0.5 * math.exp(-phase / 0.05) * math.sin(2.0 * math.pi * 60.0 * t)
+              value = env * tone + kick
+              if value > 1.0:
+                  value = 1.0
+              elif value < -1.0:
+                  value = -1.0
+              frames += struct.pack("<h", int(value * 32767))
+          with wave.open(PATH, "wb") as wav:
+              wav.setnchannels(1)
+              wav.setsampwidth(2)
+              wav.setframerate(sample_rate)
+              wav.writeframes(bytes(frames))
+          with open(PATH, "rb") as fh:
+              print("GENERATED_WAV_SHA256=%s" % hashlib.sha256(fh.read()).hexdigest())
+          PYGEN
+          cat > analyze_platform.py <<'PYANALYZE'
+          #!/usr/bin/env python3
+          """Analyze one shared synthetic WAV with the Curated Lib pipeline and emit full numerics."""
+          import argparse
+          import hashlib
+          import json
+          import math
+          import os
+          import platform
+          import sys
+          import time
+
+          import numpy as np
+
+
+          def sha256_file(path):
+              digest = hashlib.sha256()
+              with open(path, "rb") as fh:
+                  for chunk in iter(lambda: fh.read(1 << 20), b""):
+                      digest.update(chunk)
+              return digest.hexdigest()
+
+
+          def main():
+              parser = argparse.ArgumentParser()
+              parser.add_argument("--wav", required=True)
+              parser.add_argument("--model-pb", required=True)
+              parser.add_argument("--model-json", required=True)
+              parser.add_argument("--out-dir", required=True)
+              args = parser.parse_args()
+
+              os.makedirs(args.out_dir, exist_ok=True)
+              wav_sha = sha256_file(args.wav)
+              pb_sha = sha256_file(args.model_pb)
+              js_sha = sha256_file(args.model_json)
+
+              import essentia
+              import essentia.standard as es
+
+              info = {
+                  "platform": sys.platform,
+                  "machine": platform.machine(),
+                  "python": platform.python_version(),
+                  "numpy": np.__version__,
+                  "essentia": getattr(essentia, "__version__", "unknown"),
+                  "runner_arch": os.environ.get("RUNNER_ARCH", ""),
+                  "runner_os": os.environ.get("RUNNER_OS", ""),
+                  "wav_sha256": wav_sha,
+                  "model_pb_sha256": pb_sha,
+                  "model_json_sha256": js_sha,
+              }
+
+              timings = {}
+              started = time.monotonic()
+              audio44 = es.MonoLoader(filename=args.wav, sampleRate=44100)()
+              timings["monoloader_44100"] = time.monotonic() - started
+              started = time.monotonic()
+              audio16 = es.MonoLoader(filename=args.wav, sampleRate=16000, resampleQuality=4)()
+              timings["monoloader_16000"] = time.monotonic() - started
+              started = time.monotonic()
+              bpm, _ticks, bpm_conf, _est, _ints = es.RhythmExtractor2013(method="multifeature")(audio44)
+              timings["rhythm_extractor"] = time.monotonic() - started
+              started = time.monotonic()
+              key, scale, key_strength = es.KeyExtractor()(audio44)
+              timings["key_extractor"] = time.monotonic() - started
+              started = time.monotonic()
+              cls = es.TensorflowPredictEffnetDiscogs(graphFilename=args.model_pb, output="PartitionedCall:0")(audio16)
+              timings["infer_partitionedcall_0"] = time.monotonic() - started
+              started = time.monotonic()
+              emb = es.TensorflowPredictEffnetDiscogs(graphFilename=args.model_pb, output="PartitionedCall:1")(audio16)
+              timings["infer_partitionedcall_1"] = time.monotonic() - started
+
+              cls = np.asarray(cls, dtype=np.float32)
+              emb = np.asarray(emb, dtype=np.float32)
+              cls_mean = cls.mean(axis=0).astype(np.float32) if cls.ndim == 2 else cls.reshape(-1).astype(np.float32)
+              emb_mean = emb.mean(axis=0).astype(np.float32) if emb.ndim == 2 else emb.reshape(-1).astype(np.float32)
+
+              np.save(os.path.join(args.out_dir, "classification_matrix.npy"), cls)
+              np.save(os.path.join(args.out_dir, "embedding_matrix.npy"), emb)
+              np.save(os.path.join(args.out_dir, "classification_mean.npy"), cls_mean)
+              np.save(os.path.join(args.out_dir, "embedding_mean.npy"), emb_mean)
+
+              with open(args.model_json, "rb") as fh:
+                  meta = json.loads(fh.read().decode("utf-8", errors="replace"))
+              classes = [str(x) for x in (meta.get("classes") or [])]
+
+              top25 = []
+              for idx in np.argsort(-cls_mean)[:25].tolist():
+                  top25.append({
+                      "index": int(idx),
+                      "label": classes[idx] if idx < len(classes) else "",
+                      "score": float(cls_mean[idx]),
+                  })
+
+              info.update({
+                  "samples_44100": int(audio44.shape[0]),
+                  "samples_16000": int(audio16.shape[0]),
+                  "bpm": float(bpm),
+                  "bpm_confidence": float(bpm_conf),
+                  "key": str(key),
+                  "scale": str(scale),
+                  "key_strength": float(key_strength),
+                  "classification_matrix_shape": list(cls.shape),
+                  "embedding_matrix_shape": list(emb.shape),
+                  "classification_mean_len": int(cls_mean.shape[0]),
+                  "embedding_mean_len": int(emb_mean.shape[0]),
+                  "classification_mean_sum": float(cls_mean.sum()),
+                  "embedding_mean_sum": float(emb_mean.sum()),
+                  "classification_mean_abs_sum": float(np.abs(cls_mean).sum()),
+                  "embedding_mean_abs_sum": float(np.abs(emb_mean).sum()),
+                  "top25": top25,
+                  "timings": timings,
+                  "checks": {
+                      "bpm_valid": bool(math.isfinite(float(bpm)) and float(bpm) > 0.0),
+                      "key_nonempty": bool(str(key).strip()),
+                      "cls_last_dim_400": bool(int(cls.shape[-1]) == 400),
+                      "emb_last_dim_1280": bool(int(emb.shape[-1]) == 1280),
+                      "cls_finite": bool(np.all(np.isfinite(cls_mean))),
+                      "emb_finite": bool(np.all(np.isfinite(emb_mean))),
+                  },
+              })
+
+              with open(os.path.join(args.out_dir, "results.json"), "w", encoding="utf-8") as fh:
+                  json.dump(info, fh, indent=2, sort_keys=True)
+
+              print("RUNNER_OS=%s RUNNER_ARCH=%s MACHINE=%s" % (info["runner_os"], info["runner_arch"], info["machine"]))
+              print("ESSENTIA=%s NUMPY=%s PYTHON=%s" % (info["essentia"], info["numpy"], info["python"]))
+              print("WAV_SHA256=%s" % wav_sha)
+              print("MODEL_PB_SHA256=%s MODEL_JSON_SHA256=%s" % (pb_sha, js_sha))
+              print("BPM=%.6f CONF=%.6f KEY=%s SCALE=%s STRENGTH=%.6f" % (bpm, bpm_conf, key, scale, key_strength))
+              print("CLS_SHAPE=%s EMB_SHAPE=%s" % (cls.shape, emb.shape))
+              print("CLS_MEAN_LEN=%d EMB_MEAN_LEN=%d" % (cls_mean.shape[0], emb_mean.shape[0]))
+              print("TIMINGS=%s" % json.dumps(timings, sort_keys=True))
+
+              ok = all(info["checks"].values())
+              print("PLATFORM_RESULT = %s" % ("PASS" if ok else "FAIL"))
+              if not ok:
+                  print("FAILED_CHECKS=" + ",".join(k for k, v in info["checks"].items() if not v))
+              return 0 if ok else 1
+
+
+          if __name__ == "__main__":
+              raise SystemExit(main())
+          PYANALYZE
+          echo "WAV_SHA256=$(sha256sum "$WAV_NAME" | awk '{print $1}')"
+          echo "WAV_BYTES=$(wc -c < "$WAV_NAME")"
+          if [ "$(sha256sum "$WAV_NAME" | awk '{print $1}')" != "$EXPECTED_WAV_SHA256" ]; then
+            echo "SHARED_ASSET_RESULT = FAIL (synthetic WAV hash mismatch)"
+            exit 1
+          fi
+          echo "SHARED_ASSET_RESULT = PASS"
+
+      - name: Upload shared assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: assets
+          path: |
+            synthetic-30s-44100-mono16.wav
+            analyze_platform.py
+          if-no-files-found: error
+
+  windows:
+    name: Analyze on Windows x64
+    needs: prepare
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Setup Python 3.11.9 (x64)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11.9'
+          architecture: x64
+
+      - name: Download shared assets
+        uses: actions/download-artifact@v4
+        with:
+          name: assets
+
+      - name: Download validated wheel from run 47442155284
+        uses: actions/download-artifact@v4
+        with:
+          name: essentia-win-cp3.11.9
+          run-id: 47442155284
+          repository: baldera/essentia
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: wheel
+
+      - name: Install dependencies and validated wheel
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          if ($LASTEXITCODE -ne 0) { Write-Host "PIP_FAILED: pip upgrade (exit $LASTEXITCODE)"; exit 1 }
+          python -m pip install "six==1.17.0" "numpy==2.4.6"
+          if ($LASTEXITCODE -ne 0) { Write-Host "PIP_FAILED: six/numpy (exit $LASTEXITCODE)"; exit 1 }
+          $whl = Get-ChildItem wheel -Recurse -Filter *.whl -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $whl) { Write-Host "PIP_FAILED: artifact contained no wheel"; exit 1 }
+          Write-Host "WHEEL=$($whl.Name) SIZE=$($whl.Length)"
+          python -m pip install --no-deps $whl.FullName
+          if ($LASTEXITCODE -ne 0) { Write-Host "PIP_FAILED: wheel install (exit $LASTEXITCODE)"; exit 1 }
+
+      - name: Verify runner architecture (Windows)
+        shell: pwsh
+        run: |
+          $osArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+          $procArch = [System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString()
+          $pyArch = (python -c "import platform,sys;print(platform.machine());print(platform.architecture()[0])") -join " "
+          Write-Host "RUNNER_ARCH=$env:RUNNER_ARCH OS_ARCH=$osArch PROC_ARCH=$procArch PY_ARCH=$pyArch"
+          if ($env:RUNNER_ARCH -ne "X64") { Write-Host "ARCH_CHECK=FAIL (runner arch $env:RUNNER_ARCH)"; exit 1 }
+          if ($osArch -ne "X64") { Write-Host "ARCH_CHECK=FAIL (os arch $osArch)"; exit 1 }
+          if ($pyArch -notmatch "AMD64") { Write-Host "ARCH_CHECK=FAIL (python arch $pyArch)"; exit 1 }
+          Write-Host "ARCH_CHECK=PASS"
+
+      - name: Fetch Discogs-EffNet model and verify identity
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path model | Out-Null
+          $pb = "model/discogs-effnet-bs64-1.pb"
+          $js = "model/discogs-effnet-bs64-1.json"
+          curl.exe -fsSL --retry 3 -o $pb "https://essentia.upf.edu/models/feature-extractors/discogs-effnet/discogs-effnet-bs64-1.pb"
+          if ($LASTEXITCODE -ne 0) { Write-Host "MODEL_DOWNLOAD=FAIL (pb exit $LASTEXITCODE)"; exit 1 }
+          curl.exe -fsSL --retry 3 -o $js "https://essentia.upf.edu/models/feature-extractors/discogs-effnet/discogs-effnet-bs64-1.json"
+          if ($LASTEXITCODE -ne 0) { Write-Host "MODEL_DOWNLOAD=FAIL (json exit $LASTEXITCODE)"; exit 1 }
+          $pbHash = (Get-FileHash $pb -Algorithm SHA256).Hash.ToLower()
+          $jsHash = (Get-FileHash $js -Algorithm SHA256).Hash.ToLower()
+          Write-Host "MODEL_PB_SHA256=$pbHash"
+          Write-Host "MODEL_JSON_SHA256=$jsHash"
+          if ($pbHash -ne $env:EXPECTED_MODEL_PB_SHA256) { Write-Host "MODEL_IDENTITY=FAIL (pb mismatch)"; exit 1 }
+          if ($jsHash -ne $env:EXPECTED_MODEL_JSON_SHA256) { Write-Host "MODEL_IDENTITY=FAIL (json mismatch)"; exit 1 }
+          Write-Host "MODEL_IDENTITY=PASS"
+
+      - name: Run analysis (Windows x64)
+        id: analysis
+        shell: pwsh
+        run: |
+          $wavHash = (Get-FileHash "$env:WAV_NAME" -Algorithm SHA256).Hash.ToLower()
+          Write-Host "DOWNLOADED_WAV_SHA256=$wavHash"
+          if ($wavHash -ne $env:EXPECTED_WAV_SHA256) { Write-Host "SAME_WAVFILE=FAIL"; exit 1 }
+          Write-Host "SAME_WAVFILE=PASS"
+          python analyze_platform.py --wav "$env:WAV_NAME" --model-pb "model/discogs-effnet-bs64-1.pb" --model-json "model/discogs-effnet-bs64-1.json" --out-dir result-windows 2>&1 | Tee-Object -FilePath analysis_stdout.txt
+          exit $LASTEXITCODE
+
+      - name: Upload Windows results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: analysis-windows
+          path: |
+            result-windows
+            analysis_stdout.txt
+          if-no-files-found: warn
+
+  macos:
+    name: Analyze on macOS ARM64
+    needs: prepare
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - name: Setup Python 3.11.9
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11.9'
+
+      - name: Download shared assets
+        uses: actions/download-artifact@v4
+        with:
+          name: assets
+
+      - name: Install Curated Lib macOS dependencies
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "essentia-tensorflow==2.1b6.dev1389" "numpy==2.4.6" "six==1.17.0"
+          python -m pip show essentia-tensorflow | sed -n '1,3p'
+
+      - name: Verify runner architecture (macOS)
+        shell: bash
+        run: |
+          echo "RUNNER_ARCH=$RUNNER_ARCH UNAME=$(uname -m)"
+          python -c "import platform;print('PY_MACHINE='+platform.machine());print('PY_ARCH='+platform.architecture()[0])"
+          if [ "$RUNNER_ARCH" != "ARM64" ]; then echo "ARCH_CHECK=FAIL (runner arch $RUNNER_ARCH)"; exit 1; fi
+          if [ "$(uname -m)" != "arm64" ]; then echo "ARCH_CHECK=FAIL (uname $(uname -m))"; exit 1; fi
+          if [ "$(python -c 'import platform;print(platform.machine())')" != "arm64" ]; then echo "ARCH_CHECK=FAIL (python not arm64)"; exit 1; fi
+          echo "ARCH_CHECK=PASS"
+
+      - name: Fetch Discogs-EffNet model and verify identity
+        shell: bash
+        run: |
+          mkdir -p model
+          PB=model/discogs-effnet-bs64-1.pb
+          JS=model/discogs-effnet-bs64-1.json
+          curl -fsSL --retry 3 -o "$PB" "https://essentia.upf.edu/models/feature-extractors/discogs-effnet/discogs-effnet-bs64-1.pb"
+          curl -fsSL --retry 3 -o "$JS" "https://essentia.upf.edu/models/feature-extractors/discogs-effnet/discogs-effnet-bs64-1.json"
+          PBH=$(shasum -a 256 "$PB" | awk '{print $1}')
+          JSH=$(shasum -a 256 "$JS" | awk '{print $1}')
+          echo "MODEL_PB_SHA256=$PBH"
+          echo "MODEL_JSON_SHA256=$JSH"
+          if [ "$PBH" != "$EXPECTED_MODEL_PB_SHA256" ]; then echo "MODEL_IDENTITY=FAIL (pb mismatch)"; exit 1; fi
+          if [ "$JSH" != "$EXPECTED_MODEL_JSON_SHA256" ]; then echo "MODEL_IDENTITY=FAIL (json mismatch)"; exit 1; fi
+          echo "MODEL_IDENTITY=PASS"
+
+      - name: Run analysis (macOS ARM64)
+        id: analysis
+        shell: bash
+        run: |
+          WAVH=$(shasum -a 256 "$WAV_NAME" | awk '{print $1}')
+          echo "DOWNLOADED_WAV_SHA256=$WAVH"
+          if [ "$WAVH" != "$EXPECTED_WAV_SHA256" ]; then echo "SAME_WAVFILE=FAIL"; exit 1; fi
+          echo "SAME_WAVFILE=PASS"
+          python analyze_platform.py --wav "$WAV_NAME" --model-pb "model/discogs-effnet-bs64-1.pb" --model-json "model/discogs-effnet-bs64-1.json" --out-dir result-macos 2>&1 | tee analysis_stdout.txt
+          exit ${PIPESTATUS[0]}
+
+      - name: Upload macOS results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: analysis-macos
+          path: |
+            result-macos
+            analysis_stdout.txt
+          if-no-files-found: warn
+
+  compare:
+    name: Compare platforms
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Setup Python 3.11.9
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11.9'
+
+      - name: Install numpy
+        shell: bash
+        run: python -m pip install "numpy==2.4.6"
+
+      - name: Download Windows results
+        uses: actions/download-artifact@v4
+        with:
+          name: analysis-windows
+          path: analysis-windows
+
+      - name: Download macOS results
+        uses: actions/download-artifact@v4
+        with:
+          name: analysis-macos
+          path: analysis-macos
+
+      - name: Compare numeric outputs
+        shell: bash
+        run: |
+          python3 - <<'PYCOMPARE'
+          import json
+          import os
+
+          import numpy as np
+
+          W = "analysis-windows/result-windows"
+          M = "analysis-macos/result-macos"
+
+
+          def load_json(base):
+              with open(os.path.join(base, "results.json"), encoding="utf-8") as fh:
+                  return json.load(fh)
+
+
+          def load_npy(base, name):
+              return np.load(os.path.join(base, name))
+
+
+          def cosine(a, b):
+              a = np.asarray(a, dtype=np.float64).reshape(-1)
+              b = np.asarray(b, dtype=np.float64).reshape(-1)
+              if a.shape != b.shape:
+                  return None
+              na = float(np.linalg.norm(a))
+              nb = float(np.linalg.norm(b))
+              if na == 0.0 or nb == 0.0:
+                  return None
+              return float(np.dot(a, b) / (na * nb))
+
+
+          def diffs(a, b):
+              a = np.asarray(a, dtype=np.float64)
+              b = np.asarray(b, dtype=np.float64)
+              if a.shape != b.shape:
+                  return None
+              d = np.abs(a - b)
+              return {
+                  "max_abs_diff": float(d.max()),
+                  "mean_abs_diff": float(d.mean()),
+                  "rmse": float(np.sqrt((d ** 2).mean())),
+              }
+
+
+          wj = load_json(W)
+          mj = load_json(M)
+          cw = load_npy(W, "classification_mean.npy")
+          cm = load_npy(M, "classification_mean.npy")
+          ew = load_npy(W, "embedding_mean.npy")
+          em = load_npy(M, "embedding_mean.npy")
+          CW = load_npy(W, "classification_matrix.npy")
+          CM = load_npy(M, "classification_matrix.npy")
+          EW = load_npy(W, "embedding_matrix.npy")
+          EM = load_npy(M, "embedding_matrix.npy")
+
+          expected_wav = os.environ.get("EXPECTED_WAV_SHA256", "")
+          report = {
+              "same_wav_sha256": bool(wj["wav_sha256"] == mj["wav_sha256"] == expected_wav),
+              "same_model_pb_sha256": bool(wj["model_pb_sha256"] == mj["model_pb_sha256"]),
+              "same_model_json_sha256": bool(wj["model_json_sha256"] == mj["model_json_sha256"]),
+              "windows": {
+                  "runner_os": wj["runner_os"], "runner_arch": wj["runner_arch"], "machine": wj["machine"],
+                  "essentia": wj["essentia"], "numpy": wj["numpy"], "python": wj["python"],
+                  "bpm": wj["bpm"], "bpm_confidence": wj["bpm_confidence"],
+                  "key": wj["key"], "scale": wj["scale"], "key_strength": wj["key_strength"],
+                  "classification_matrix_shape": wj["classification_matrix_shape"],
+                  "embedding_matrix_shape": wj["embedding_matrix_shape"],
+                  "timings": wj["timings"],
+              },
+              "macos": {
+                  "runner_os": mj["runner_os"], "runner_arch": mj["runner_arch"], "machine": mj["machine"],
+                  "essentia": mj["essentia"], "numpy": mj["numpy"], "python": mj["python"],
+                  "bpm": mj["bpm"], "bpm_confidence": mj["bpm_confidence"],
+                  "key": mj["key"], "scale": mj["scale"], "key_strength": mj["key_strength"],
+                  "classification_matrix_shape": mj["classification_matrix_shape"],
+                  "embedding_matrix_shape": mj["embedding_matrix_shape"],
+                  "timings": mj["timings"],
+              },
+              "delta": {
+                  "bpm_abs_diff": abs(float(wj["bpm"]) - float(mj["bpm"])),
+                  "bpm_confidence_abs_diff": abs(float(wj["bpm_confidence"]) - float(mj["bpm_confidence"])),
+                  "key_strength_abs_diff": abs(float(wj["key_strength"]) - float(mj["key_strength"])),
+                  "same_key": bool(wj["key"] == mj["key"]),
+                  "same_scale": bool(wj["scale"] == mj["scale"]),
+              },
+              "cosine_similarity": {
+                  "classification_mean": cosine(cw, cm),
+                  "embedding_mean": cosine(ew, em),
+                  "classification_matrix_flat": cosine(CW, CM),
+                  "embedding_matrix_flat": cosine(EW, EM),
+              },
+              "differences": {
+                  "classification_mean": diffs(cw, cm),
+                  "embedding_mean": diffs(ew, em),
+                  "classification_matrix": diffs(CW, CM),
+                  "embedding_matrix": diffs(EW, EM),
+              },
+              "top25_windows": wj["top25"],
+              "top25_macos": mj["top25"],
+              "top25_index_overlap": len({x["index"] for x in wj["top25"]} & {x["index"] for x in mj["top25"]}),
+          }
+
+          with open("comparison.json", "w", encoding="utf-8") as fh:
+              json.dump(report, fh, indent=2, sort_keys=True)
+
+          print("SAME_WAVFILE=%s" % report["same_wav_sha256"])
+          print("SAME_MODEL=%s" % (report["same_model_pb_sha256"] and report["same_model_json_sha256"]))
+          print("WIN_ARCH=%s MAC_ARCH=%s" % (report["windows"]["runner_arch"], report["macos"]["runner_arch"]))
+          print("BPM_WIN=%.6f BPM_MAC=%.6f ABS_DIFF=%.6g KEY_WIN=%s %s KEY_MAC=%s %s" % (
+              report["windows"]["bpm"], report["macos"]["bpm"], report["delta"]["bpm_abs_diff"],
+              report["windows"]["key"], report["windows"]["scale"],
+              report["macos"]["key"], report["macos"]["scale"]))
+          print("COSINE=%s" % json.dumps(report["cosine_similarity"], sort_keys=True))
+          print("DIFFS=%s" % json.dumps(report["differences"], sort_keys=True))
+          print("TOP25_INDEX_OVERLAP=%d" % report["top25_index_overlap"])
+          print("COMPARISON_RESULT = COMPLETE")
+          print(json.dumps(report, indent=2, sort_keys=True))
+          PYCOMPARE
+
+      - name: Upload comparison report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: comparison-report
+          path: comparison.json
+          if-no-files-found: warn
